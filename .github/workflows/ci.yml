@@ -1,0 +1,295 @@
+name: finops-quality-gate
+
+# The release gate, the same as `make gate` / scripts/gate.ps1 locally:
+#   1. ruff (lint and format, pinned version); the web UI's type check, tests and build
+#   2. pytest (offline: the test suite blocks any network or AWS call), with a
+#      Postgres service so the checkpoint, table and memory tests run on Postgres too
+#   3. python -m finops_agent.evals: golden set, retrieval, security cases, and the
+#      question-by-question comparison with finops_agent/evals/baselines/scripted.json.
+#      Any gate question or security case failing, or any question that passed in
+#      the baseline and fails now, fails the job.
+#   4. The gate is tested itself: the same evaluation with one wrong amount planted
+#      in one answer (--plant-wrong-amount) must fail, or this job fails.
+#   5. The container: docker compose up, then /healthz and one answered question.
+#      The browser tests: the built UI in Chromium against the real API (e2e job).
+#   6. Security: known vulnerabilities in Python and npm dependencies and in the
+#      image (high and critical with a fix available fail the job); the alert
+#      rules are checked and unit-tested with promtool.
+# Everything here runs on the scripted models: no credentials, no model cost.
+# Real-model evaluation, the LLM judge, Ragas and Bedrock grounding are billed and
+# need AWS credentials; they run by hand and not here.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUFF_VERSION: "0.15.13"
+  UV_VERSION: "0.14.0"
+  PYTHON_VERSION: "3.11"
+  # Official Docker Hub library images, pulled from Google's public mirror: on shared
+  # runners, anonymous pulls from Docker Hub and from public.ecr.aws hit their limits.
+  POSTGRES_IMAGE: mirror.gcr.io/library/postgres:16-alpine
+  PYTHON_IMAGE: mirror.gcr.io/library/python:3.11-slim
+  NODE_IMAGE: mirror.gcr.io/library/node:22-slim
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install ruff
+        run: python -m pip install "ruff==${RUFF_VERSION}"
+      - name: Lint
+        run: python -m ruff check finops_agent tests
+      - name: Format
+        run: python -m ruff format --check finops_agent tests
+      - name: Lock files match pyproject.toml
+        # `make lock` keeps the pinned versions, so this only changes the files when
+        # pyproject.toml has a dependency the locks do not reflect.
+        run: |
+          python -m pip install "uv==${UV_VERSION}"
+          make lock UV=uv
+          git diff --exit-code -- requirements/ \
+            || { echo "::error::requirements/*.txt are out of date: run make lock"; exit 1; }
+      - name: Committed secrets
+        # On the clean checkout, before anything runs: only what is in git is scanned.
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: "1"
+          format: table
+      - name: Alert rules
+        run: |
+          docker run --rm -v "$PWD/deploy/monitoring:/rules:ro" --entrypoint promtool \
+            quay.io/prometheus/prometheus:v3.5.0 check rules /rules/alerts.yml
+          docker run --rm -v "$PWD/deploy/monitoring:/rules:ro" -w /rules --entrypoint promtool \
+            quay.io/prometheus/prometheus:v3.5.0 test rules alerts_test.yml
+          docker run --rm -v "$PWD/deploy/monitoring:/cfg:ro" --entrypoint promtool \
+            quay.io/prometheus/prometheus:v3.5.0 check config /cfg/prometheus.yml --syntax-only
+          docker run --rm -v "$PWD/deploy/monitoring:/cfg:ro" --entrypoint amtool \
+            quay.io/prometheus/alertmanager:v0.28.1 check-config /cfg/alertmanager.yml
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Known vulnerabilities (runtime dependencies)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Type check
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npm run build
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16-alpine
+        env:
+          POSTGRES_USER: finops
+          POSTGRES_PASSWORD: finops
+          POSTGRES_DB: finops_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U finops -d finops_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      FINOPS_TEST_POSTGRES_URL: postgresql://finops:finops@127.0.0.1:5432/finops_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install
+        # The runner's preinstalled pip and setuptools can carry known vulnerabilities.
+        run: |
+          python -m pip install --upgrade pip "setuptools>=84.1"
+          python -m pip install --require-hashes --no-deps -r requirements/dev.txt
+          python -m pip install --no-deps -e .
+      - name: Known vulnerabilities (Python dependencies)
+        run: |
+          python -m pip install pip-audit
+          # CVE-2026-137940 (pillow, every release, no fix yet): pillow is only in the
+          # test environment (fpdf2 and two retrieval tests build fixtures with it) and
+          # not in the image; the production lock below is audited without exceptions.
+          # Remove this ignore once pillow ships a fix (Dependabot will propose it).
+          pip-audit --progress-spinner off --skip-editable --ignore-vuln CVE-2026-137940
+          # And what the image installs (requirements/prod.txt), checked on its own.
+          pip-audit --progress-spinner off --require-hashes --disable-pip -r requirements/prod.txt
+      - name: Postgres 16 client tools (the restore drill test needs the server's version)
+        # From the PostgreSQL project's apt repository (PGDG): the runner's default
+        # sources do not carry older major versions.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -q --no-install-recommends postgresql-client-16
+          /usr/lib/postgresql/16/bin/pg_restore --version
+      - name: Tests
+        run: python -m pytest -q
+
+  release-gate:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install
+        # The runner's preinstalled pip and setuptools can carry known vulnerabilities.
+        run: |
+          python -m pip install --upgrade pip "setuptools>=84.1"
+          python -m pip install --require-hashes --no-deps -r requirements/dev.txt
+          python -m pip install --no-deps -e .
+      - name: Offline evaluation and release gate
+        run: python -m finops_agent.evals --output build/evals/report.json
+      - name: The gate catches a wrong amount
+        # One amount in one answer is moved by 7 % after every check in the agent has
+        # passed. If the evaluation still passes, the gate is broken: fail the job.
+        run: |
+          if python -m finops_agent.evals --no-matrix --plant-wrong-amount \
+              --output build/evals/canary.json; then
+            echo "::error::A planted wrong amount was not caught by the release gate"
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          report = json.load(open("build/evals/canary.json"))
+          assert report["planted_wrong_amount"], "nothing was planted"
+          assert not report["release_ok"]
+          print("Caught the wrong amount planted in", report["planted_wrong_amount"])
+          PY
+      - name: Grounding threshold check
+        # Recomputes the calibration; a change in answers or evidence that moves
+        # the threshold shows up in the report for review (it does not fail the job).
+        run: python -m finops_agent.evals.calibrate_grounding --output build/evals/grounding-calibration.json
+      - name: Judge calibration (deterministic checks only)
+        run: python -m finops_agent.evals.judge_report --output build/evals/judge-calibration.json
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: evaluation-reports
+          path: build/evals/
+          if-no-files-found: warn
+
+  e2e:
+    # The built UI in Chromium against the real API (scripts/e2e_server.py): sign-in,
+    # answers with evidence, scope, clarification, proposal review, admin queue,
+    # anomalies and sign-out.
+    needs: [web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip "setuptools>=84.1"
+          python -m pip install --require-hashes --no-deps -r requirements/dev.txt
+          python -m pip install --no-deps -e .
+          cd web && npm ci --no-audit --no-fund
+      - name: Build the UI and install Chromium
+        working-directory: web
+        run: |
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Browser tests
+        working-directory: web
+        env:
+          E2E_PYTHON: python
+        run: npm run e2e
+      - name: Keep the report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report/
+            web/test-results/
+          if-no-files-found: ignore
+
+  container:
+    needs: [test, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the stack
+        run: docker compose up --build --detach --wait --wait-timeout 300
+      - name: Health and one question through the served UI's API
+        run: |
+          curl -fsS http://127.0.0.1:8000/healthz
+          curl -fsS http://127.0.0.1:8000/ | grep -q '<div id="root">'
+          TOKEN=$(curl -fsS -X POST http://127.0.0.1:8000/demo/login \
+            -H 'content-type: application/json' -d '{"user_id":"omar.lim"}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+          curl -fsS -X POST http://127.0.0.1:8000/v1/questions \
+            -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+            -d '{"question":"How much did PRJ-0102 spend in July 2025?"}' | grep -q 'SGD 84,000.00'
+      - name: A draft survives a restart of the API container
+        run: |
+          python3 scripts/restart_check.py ask
+          docker compose restart api
+          docker compose up --wait --wait-timeout 120
+          python3 scripts/restart_check.py submit
+      - name: Scan the image for known vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: finops-agent:local
+          # Vulnerabilities only: secret rules match example text in third-party SDK
+          # docstrings (a GCP service-account rule). This repository's own files are
+          # scanned for secrets in the lint job, on a clean checkout.
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop
+        if: always()
+        run: docker compose down --volumes

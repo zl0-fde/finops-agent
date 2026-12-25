@@ -1,0 +1,2 @@
+billing_period,provider,commitment_id,commitment_type,scope_account_id,term_start,term_end,committed_amount,used_amount,utilization_pct,coverage_pct,currency
+2026-06,AWS,sp-example-1y,savings_plan,payer,2026-01-01,2026-12-31,10000.00,9650.00,96.50,58.20,USD
