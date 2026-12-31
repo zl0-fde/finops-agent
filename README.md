@@ -1,6 +1,6 @@
 # FinOps Agent
 
-A question-answering and optimization agent for healthcare-group cloud costs. It answers "how much did project X spend", "why did it go up and what can we do about it", and "what does the policy say". Optimization suggestions open a ticket only after a human confirms them.
+A question-answering and optimization agent for enterprise cloud costs. It lets FinOps, engineering and finance teams ask questions about their cloud spending in plain language, detects cost anomalies, and recommends optimizations with projected savings. It answers "how much did project X spend", "why did it go up and what can we do about it", and "what does the policy say". Optimization suggestions open a ticket only after a human confirms them.
 
 The model reads questions, chooses tools and words answers. Code does the rest: it builds the SQL, applies the caller's access, computes every amount, checks each answer before it is shown, and lets a ticket be raised only after a person approves.
 
