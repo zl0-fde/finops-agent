@@ -556,9 +556,9 @@ et-xmlfile==2.0.0 \
     --hash=sha256:7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa \
     --hash=sha256:dab3f4764309081ce75662649be815c4c9081e88f0837825f90fd28317d4da54
     # via openpyxl
-fakeredis==2.42.0 \
-    --hash=sha256:79d20d3721e84ea7f6703b315d6868acefcea16a4aabd2e60d6a25324ecfd5b7 \
-    --hash=sha256:d61574efa23a72cd8e67c1c15a36fea793d379f33d31c7dc1c027f4b977582fa
+fakeredis==2.42.1 \
+    --hash=sha256:10ef338dba186cadaca2ca350f28317f625bcef2e38e4138a6fa805f00566cf0 \
+    --hash=sha256:bf331e11129a98bc7023f5781bf746115d80f012b6bd3dccb7deb3af06f15824
     # via cloud-finops-agent (pyproject.toml)
 fastapi==0.168.4 \
     --hash=sha256:20f79c987662b83fffef28c71b4893335f5019638e05ab99d9da7c836bed107a \
